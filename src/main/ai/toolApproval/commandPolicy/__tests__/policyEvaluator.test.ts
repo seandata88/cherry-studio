@@ -496,8 +496,55 @@ describe('structured command policy', () => {
 
   it.each([
     'python3 -c "print(1)" <<< \'import os; os.remove("victim")\'',
-    "pwsh -Command 'Write-Output ok' <<< 'Remove-Item file'"
+    "pwsh -Command 'Write-Output ok' <<< 'Remove-Item file'",
+    "bash -s -c 'echo ok' <<< 'rm file'",
+    "bash -sc 'echo ok' <<< 'rm file'",
+    "bash -s -o pipefail -c 'echo ok' <<< 'rm file'"
   ])('does not treat stdin of -c or -Command script interpreters as code: %s', async (command) => {
     expect((await evaluate(command, 'assistant')).effect).toBe('ask')
+  })
+
+  it.each([
+    "bash -o pipefail <<< 'rm file'",
+    "bash -eo pipefail <<< 'rm file'",
+    "bash -O extglob <<< 'rm file'",
+    "bash +o errexit <<< 'rm file'",
+    "bash --rcfile /dev/null <<< 'rm file'",
+    "bash -s -- -c 'echo ok' <<< 'rm file'",
+    "bash -s arg1 -c 'echo ok' <<< 'rm file'",
+    "bash -s -c 'rm file' <<< 'echo ok'",
+    'python3 -W ignore <<< "import os; os.remove(\'victim\')"',
+    'python3 0<<< "import os; os.remove(\'victim\')"',
+    '0<<< "import os; os.remove(\'victim\')" python3',
+    'node -r fs <<< \'require("fs").unlinkSync("victim")\'',
+    'cat <<< "import os; os.remove(\'victim\')" | python3',
+    '{ cat | cat; } <<< "import os; os.remove(\'victim\')" | python3'
+  ])('consumes known interpreter option values and owned stdin: %s', async (command) => {
+    expect((await evaluate(command, 'assistant')).effect).toBe('deny')
+  })
+
+  it.each([
+    "bash --unknown-opt foo <<< 'rm file'",
+    "python3 --unknown-opt foo <<< 'print(1)'",
+    'bash "$OPT" <<< \'rm file\''
+  ])('marks ambiguous interpreter execution modes incomplete: %s', async (command) => {
+    expect((await resolveInvocationCommands(command, 'bash')).complete).toBe(false)
+    expect((await evaluate(command, 'assistant')).effect).toBe('ask')
+  })
+
+  it('checks redirection descriptors and pipeline ownership for interpreter stdin', async () => {
+    for (const command of [
+      "echo 'print(1)' | python3 3<<< 'import os; os.remove(\"victim\")'",
+      "echo 'print(1)' | 3<<< 'import os; os.remove(\"victim\")' python3",
+      "echo 'print(1)' | python3 3<<'EOF'\nimport os; os.remove(\"victim\")\nEOF",
+      'echo ignored <<< \'import os; os.remove("victim")\' | python3',
+      'cat file <<< \'import os; os.remove("victim")\' | python3'
+    ]) {
+      expect((await evaluate(command, 'assistant')).effect).toBe('ask')
+      expect((await resolveInvocationCommands(command, 'bash')).complete).toBe(false)
+    }
+    expect((await resolveInvocationCommands("echo 'print(1)' | python3 3<<< 'print(2)'", 'bash')).complete).toBe(false)
+    expect((await resolveInvocationCommands("echo 'print(1)' | 3<<< 'print(2)' python3", 'bash')).complete).toBe(false)
+    expect((await evaluate("bash -o pipefail script.sh <<< 'rm file'", 'assistant')).effect).toBe('allow')
   })
 })

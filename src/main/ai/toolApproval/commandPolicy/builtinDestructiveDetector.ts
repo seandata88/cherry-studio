@@ -1,5 +1,5 @@
 import { parseCommandSyntax } from './commandParser'
-import { discardsGitWorktree, interpretCommand } from './commandSemantics'
+import { classifyInterpreterExecution, discardsGitWorktree, interpretCommand } from './commandSemantics'
 import { parseShellCommand, resolveCommand, type ShellCommand, type ShellHeredoc } from './shellCommandParser'
 
 const MAX_ANALYSIS_DEPTH = 4
@@ -356,14 +356,6 @@ function optionValue(args: readonly string[], flags: readonly string[]): string 
   return undefined
 }
 
-/** Shell code flag, including combined short flags such as `bash -lc '…'`. */
-function shellCodeArgument(args: readonly string[]): string | undefined {
-  for (let index = 0; index < args.length; index++) {
-    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(args[index]) && args[index + 1] !== undefined) return args[index + 1]
-  }
-  return undefined
-}
-
 function decodePowerShellBase64(value: string | undefined): string | undefined {
   if (!value) return undefined
   try {
@@ -379,12 +371,12 @@ function powershellCommand(args: readonly string[]): string | undefined {
     if (flag === '-encodedcommand' || flag === '-enc' || flag === '-ec') {
       return decodePowerShellBase64(args[index + 1])
     }
-    if (flag === '-command' || flag === '-c') return args[index + 1]
+    if (flag === '-command' || flag === '-c') return args[index + 1] === '-' ? undefined : args[index + 1]
   }
   let index = 0
   while (index < args.length && args[index].startsWith('-')) {
     const flag = args[index].toLowerCase()
-    if (flag === '-file') return undefined
+    if (flag === '-file' || flag === '-f') return undefined
     index += POWERSHELL_VALUE_FLAGS.has(flag) ? 2 : 1
   }
   return index < args.length ? args.slice(index).join(' ') : undefined
@@ -525,16 +517,19 @@ function analyzeArgv(argv: readonly string[] | undefined, depth: number): string
 
 function reasonForNestedCommand(name: string, args: readonly string[], depth: number): string | undefined {
   if (depth >= MAX_ANALYSIS_DEPTH) return undefined
-  if (SHELLS.has(name)) return analyzeNested(shellCodeArgument(args), depth)
-  if (PYTHON.has(name)) {
-    const code = optionValue(args, ['-c'])
-    return code === undefined ? undefined : detectPythonDeletion(code)
+  const mode = classifyInterpreterExecution(name, args)
+  if (mode) {
+    if (mode.kind === 'inline') {
+      const code = mode.encoded ? decodePowerShellBase64(mode.code) : mode.code
+      if (SHELLS.has(name)) return analyzeNested(code, depth)
+      if (PYTHON.has(name)) return code === undefined ? undefined : detectPythonDeletion(code)
+      if (NODE.has(name)) return code === undefined ? undefined : detectNodeDeletion(code)
+      if (POWERSHELL.has(name)) return analyzeNested(code, depth, true)
+    }
+    if (POWERSHELL.has(name) && mode.kind === 'file') return analyzeNested(powershellCommand(args), depth, true)
+    return undefined
   }
-  if (NODE.has(name)) {
-    const code = optionValue(args, ['-e', '--eval', '-p', '--print'])
-    return code === undefined ? undefined : detectNodeDeletion(code)
-  }
-  if (POWERSHELL.has(name)) return analyzeNested(powershellCommand(args), depth, true)
+  if (name === 'fish') return analyzeNested(optionValue(args, ['-c', '--command']), depth)
   if (CMD.has(name)) return analyzeNested(cmdCommand(args), depth)
   if (name === 'ssh') return analyzeNested(sshCommand(args), depth)
   if (name === 'su' || name === 'runuser') return analyzeNested(suCommand(args), depth)
@@ -573,35 +568,18 @@ function reasonForCommand(command: ShellCommand, depth: number): string | undefi
 
 /** Whether an interpreter with these arguments executes its standard input as code. */
 function readsStandardInput(name: string, args: readonly string[]): boolean {
-  if (!SHELLS.has(name) && !PYTHON.has(name) && !NODE.has(name) && !POWERSHELL.has(name)) return false
+  const mode = classifyInterpreterExecution(name, args)
+  if (mode) return mode.kind === 'stdin'
+  if (name !== 'fish') return false
   let optionsEnded = false
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]
+  for (const arg of args) {
     if (arg === '-') return true
     if (!optionsEnded && arg === '--') {
       optionsEnded = true
       continue
     }
     if (!optionsEnded && arg.startsWith('-')) {
-      if (SHELLS.has(name)) {
-        if (/^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) return false
-        if (/^-[A-Za-z]*s[A-Za-z]*$/.test(arg)) return true
-      }
-      if (PYTHON.has(name) && arg.startsWith('-c')) return false
-      if (
-        NODE.has(name) &&
-        (arg === '--eval' ||
-          arg.startsWith('--eval=') ||
-          arg === '--print' ||
-          arg.startsWith('--print=') ||
-          /^-[^-]*[ep]/.test(arg))
-      )
-        return false
-      if (POWERSHELL.has(name)) {
-        const lower = arg.toLowerCase()
-        if (lower === '-ec' || lower === '-enc' || lower === '-encodedcommand') return false
-        if (POWERSHELL_VALUE_FLAGS.has(lower)) index++
-      }
+      if (arg === '-c' || arg === '--command' || arg.startsWith('--command=')) return false
       continue
     }
     return false

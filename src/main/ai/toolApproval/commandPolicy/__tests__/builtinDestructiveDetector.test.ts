@@ -393,8 +393,30 @@ describe('detectBuiltinDestructiveCommand scripts', () => {
     "python3 -c'print(1)' <<< 'import os; os.remove(\"victim\")'",
     'node --eval="console.log(1)" <<< \'require("fs").unlinkSync("victim")\'',
     "pwsh -Command 'Write-Output ok' <<< 'Remove-Item file'",
-    'sh -c "echo ok" <<< "rm file"'
+    'sh -c "echo ok" <<< "rm file"',
+    "bash -s -c 'echo ok' <<< 'rm file'",
+    "bash -sc 'echo ok' <<< 'rm file'",
+    "bash -o pipefail script.sh <<< 'rm file'",
+    "echo 'print(1)' | python3 3<<< 'import os; os.remove(\"victim\")'",
+    "echo 'print(1)' | 3<<< 'import os; os.remove(\"victim\")' python3",
+    'echo ignored <<< \'import os; os.remove("victim")\' | python3'
   ])('does not treat data stdin on file or inline-code interpreters as executed code: %s', (command) => {
     expect(detectBuiltinDestructiveCommand(command)).toBeUndefined()
+  })
+
+  it.each([
+    ["bash -o pipefail <<< 'rm file'", 'permanent file deletion'],
+    ["bash -eo pipefail <<< 'rm file'", 'permanent file deletion'],
+    ["bash -O extglob <<< 'rm file'", 'permanent file deletion'],
+    ["bash --rcfile /dev/null <<< 'rm file'", 'permanent file deletion'],
+    ["bash -s -- -c 'echo ok' <<< 'rm file'", 'permanent file deletion'],
+    ["bash -s -c 'rm file' <<< 'echo ok'", 'permanent file deletion'],
+    ['python3 -W ignore <<< "import os; os.remove(\'victim\')"', 'scripted permanent file deletion'],
+    ['python3 0<<< "import os; os.remove(\'victim\')"', 'scripted permanent file deletion'],
+    ['node -r fs <<< \'require("fs").unlinkSync("victim")\'', 'scripted permanent file deletion'],
+    ['cat <<< "import os; os.remove(\'victim\')" | python3', 'scripted permanent file deletion'],
+    ['{ cat | cat; } <<< "import os; os.remove(\'victim\')" | python3', 'scripted permanent file deletion']
+  ])('consumes known option operands and forwards owned stdin to interpreters: %s', (command, reason) => {
+    expect(detectBuiltinDestructiveCommand(command)).toBe(reason)
   })
 })

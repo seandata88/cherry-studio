@@ -17,11 +17,16 @@ import {
 } from './commandParser'
 import {
   canonicalOption,
+  classifyInterpreterExecution,
   type CommandSemantics,
   discardsGitWorktree,
   executedCommandWords,
   findHeredocConsumer,
-  interpretCommand
+  interpretCommand,
+  isStdinForwardingCat,
+  redirectionTargetsCommand,
+  sharesPipeline,
+  targetsStdin
 } from './commandSemantics'
 import { commandPolicySchema, type CommandPolicyRule, type CommandSelector } from './policySchema'
 
@@ -106,32 +111,14 @@ function interpreterLanguage(executable: string): string {
   return executable === 'pwsh' ? 'powershell' : executable
 }
 
-function isPowerShellStdinCommand(command: CommandSemantics): boolean {
-  return (
-    (command.executable === 'powershell' || command.executable === 'pwsh') &&
-    command.inline?.code === '-' &&
-    command.args.includes(command.inline.word)
-  )
-}
-
 function readsStdinScript(command: CommandSemantics): boolean {
-  if (!INTERPRETERS.has(command.executable)) return false
-  if (command.inline && !isPowerShellStdinCommand(command)) return false
-  let optionsEnded = false
-  for (const { value } of command.args) {
-    if (value === undefined) return false
-    if (value === '-') return true
-    if (!optionsEnded && value === '--') {
-      optionsEnded = true
-      continue
-    }
-    if (!optionsEnded && value.startsWith('-')) {
-      if (SHELLS.has(command.executable) && /^-[A-Za-z]*s[A-Za-z]*$/.test(value)) return true
-      continue
-    }
-    return false
-  }
-  return true
+  if (!INTERPRETERS.has(command.executable) || command.inline) return false
+  return (
+    classifyInterpreterExecution(
+      command.executable,
+      command.args.map(({ value }) => value)
+    )?.kind === 'stdin'
+  )
 }
 
 function appendSource(
@@ -171,11 +158,7 @@ function appendSource(
     }
     commands.push(command)
     if (command.incomplete) analysis.diagnostics.push({ reason: 'incomplete-command', range: node.range })
-    if (
-      command.inline?.code !== undefined &&
-      !isPowerShellStdinCommand(command) &&
-      ['bash', 'powershell'].includes(command.inline.language)
-    )
+    if (command.inline?.code !== undefined && ['bash', 'powershell'].includes(command.inline.language))
       commands.push(
         ...appendSource(
           analysis,
@@ -186,8 +169,10 @@ function appendSource(
         )
       )
     // `find -exec` runs an argv of its own; give it a separate pipeline so it is not read as stdin.
-    for (const [index, words] of executedCommandWords(command).entries())
-      visit({ ...node, pipeline: `${node.pipeline}:exec:${index}`, words })
+    for (const [index, words] of executedCommandWords(command).entries()) {
+      const execPipeline = `${node.pipeline}:exec:${index}`
+      visit({ ...node, pipeline: execPipeline, pipelines: [execPipeline], words })
+    }
   }
   for (const node of parsed.commands) {
     node.id = analysis.commands.length
@@ -208,10 +193,13 @@ function appendSource(
     if (language === 'bash' || language === 'powershell')
       commands.push(...appendSource(analysis, code, language, depth + 1, range))
   }
+  const directStdinCommands = new Set<ExecutableCommand>()
   for (const heredoc of parsed.heredocs) {
+    if (!targetsStdin(heredoc)) continue
     const resolved = findHeredocConsumer(parsed, heredoc)
     const consumer = resolved && commands.find(({ node }) => node === resolved.node)
     if (!consumer || !stdinInterpreters.has(consumer)) continue
+    if (heredoc.owner === consumer.node.range.start) directStdinCommands.add(consumer.node)
     applyStdinInline(
       consumer,
       heredoc.body,
@@ -220,29 +208,43 @@ function appendSource(
     )
   }
   for (const command of stdinInterpreters) {
-    const pipelineRedirects = parsed.redirections.filter(({ pipeline }) => pipeline === command.node.pipeline)
+    const pipelineRedirects = parsed.redirections.filter((redirect) =>
+      redirectionTargetsCommand(parsed, redirect, command.node)
+    )
     let hasUnresolvedInput = false
     for (const redirect of pipelineRedirects) {
+      if (isOutputOnlyRedirection(redirect) || !targetsStdin(redirect)) continue
       if (redirect.operator === '<<<') {
+        if (redirect.owner === command.node.range.start) directStdinCommands.add(command.node)
         if (redirect.target?.value !== undefined) {
           applyStdinInline(command, redirect.target.value, redirect.target, redirect.range)
         } else {
           hasUnresolvedInput = true
         }
-      } else if (!isOutputOnlyRedirection(redirect)) {
+      } else {
         hasUnresolvedInput = true
       }
     }
+    const upstream = commands.filter(
+      (other) =>
+        other !== command &&
+        other.node.range.source === source &&
+        other.node.range.end <= command.node.range.start &&
+        sharesPipeline(other.node, command.node)
+    )
     if (
       hasUnresolvedInput ||
-      ((!command.inline || isPowerShellStdinCommand(command)) &&
+      (!command.inline &&
         commands.some(
           (other) =>
             other !== command &&
             other.node.range.source === source &&
-            other.node.pipeline === command.node.pipeline &&
-            other.node.range.start < command.node.range.start
-        ))
+            sharesPipeline(other.node, command.node) &&
+            (SHELLS.has(command.executable) || other.node.range.start < command.node.range.start)
+        )) ||
+      (command.inline &&
+        !directStdinCommands.has(command.node) &&
+        upstream.some((other) => !isStdinForwardingCat(other)))
     ) {
       analysis.diagnostics.push({ reason: 'unresolved-interpreter-input', range: command.node.range })
     }
@@ -345,7 +347,7 @@ function matchesDetector(
       return (
         INTERPRETERS.has(executable) &&
         commands.some(
-          (other) => other.node.pipeline === command.node.pipeline && ['curl', 'wget'].includes(other.executable)
+          (other) => sharesPipeline(other.node, command.node) && ['curl', 'wget'].includes(other.executable)
         )
       )
     case 'inline-interpreter':

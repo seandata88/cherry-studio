@@ -1,4 +1,17 @@
-import type { CommandAnalysis, CommandHeredoc, CommandWord, ExecutableCommand } from './commandParser'
+import type {
+  CommandAnalysis,
+  CommandHeredoc,
+  CommandRange,
+  CommandRedirection,
+  CommandWord,
+  ExecutableCommand
+} from './commandParser'
+
+export type InterpreterExecutionMode =
+  | { kind: 'inline'; language: string; code?: string; wordIndex: number; encoded?: boolean }
+  | { kind: 'stdin'; language: string }
+  | { kind: 'file'; language: string }
+  | { kind: 'ambiguous'; language: string }
 
 export interface CommandSemantics {
   node: ExecutableCommand
@@ -503,7 +516,6 @@ export function interpretCommand(node: ExecutableCommand): CommandSemantics | un
     result.incomplete = true
   const executable = result.executable
   const args = result.args
-  const shells = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']
   if (executable === 'eval' || (node.dialect === 'powershell' && ['invoke-expression', 'iex'].includes(executable))) {
     const code = args.filter(({ value }) => value?.toLowerCase() !== '-command')
     const word = code[0]
@@ -516,50 +528,55 @@ export function interpretCommand(node: ExecutableCommand): CommandSemantics | un
     result.incomplete ||= !result.inline?.code
     return result
   }
-  let scriptIndex = -1
-  let language = executable
-  if (shells.includes(executable)) {
-    scriptIndex = args.findIndex(({ value }) => value !== undefined && /^-[a-z]*c[a-z]*$/.test(value)) + 1
-    if (scriptIndex > 0) language = 'bash'
-  } else if (['powershell', 'pwsh'].includes(executable)) {
-    scriptIndex =
-      args.findIndex(({ value }) =>
-        ['-command', '-c', '-encodedcommand', '-enc', '-ec'].includes(value?.toLowerCase() ?? '')
-      ) + 1
-    language = 'powershell'
-  } else if (
-    ['node', 'nodejs', 'python', 'python3', 'py', 'ruby', 'perl', 'osascript', 'deno', 'bun'].includes(executable)
-  ) {
-    const codeOptions = ['-c', '-e', '--eval', '-p', '--print']
-    scriptIndex = args.findIndex(({ value }) => codeOptions.includes(value ?? '')) + 1
-    const evalWord = args.find(({ value }) => value !== undefined && /^--(?:eval|print)=/.test(value))
-    if (!scriptIndex && evalWord)
-      result.inline = { language, code: evalWord.value!.replace(/^[^=]*=/, ''), word: evalWord }
-    // Short-option grammar differs per interpreter, so `-c'code'` or `-pe` is not decoded.
-    if (args.some(({ value }) => value !== undefined && !codeOptions.includes(value) && /^-[A-Za-z]*[cep]/.test(value)))
-      result.incomplete = true
-  } else if (executable === 'fish') {
-    scriptIndex = args.findIndex(({ value }) => value === '-c' || value === '--command') + 1
-    result.incomplete = true
-  } else if (executable === 'cmd') {
-    scriptIndex = args.findIndex(({ value }) => ['/c', '/k'].includes(value?.toLowerCase() ?? '')) + 1
-    language = 'cmd'
-  }
-  if (scriptIndex > 0) {
-    const word = args[scriptIndex]
-    if (!word) result.incomplete = true
-    else {
-      let code = word.value
-      if (
-        language === 'powershell' &&
-        ['-encodedcommand', '-enc', '-ec'].includes(args[scriptIndex - 1].value?.toLowerCase() ?? '') &&
-        code !== undefined
-      ) {
-        if (!/^[A-Za-z0-9+/]+={0,2}$/.test(code)) result.incomplete = true
-        else code = Buffer.from(code, 'base64').toString('utf16le')
+  const executionMode = classifyInterpreterExecution(
+    executable,
+    args.map(({ value }) => value)
+  )
+  if (executionMode) {
+    if (executionMode.kind === 'inline') {
+      const word = args[executionMode.wordIndex]
+      if (!word) result.incomplete = true
+      else {
+        let code = executionMode.code
+        if (executionMode.encoded && code !== undefined) {
+          if (!/^[A-Za-z0-9+/]+={0,2}$/.test(code)) result.incomplete = true
+          else code = Buffer.from(code, 'base64').toString('utf16le')
+        }
+        result.inline = { language: executionMode.language, code, word }
+        if (code === undefined) result.incomplete = true
       }
-      result.inline = { language, code, word }
-      if (code === undefined || language === 'cmd') result.incomplete = true
+    } else if (executionMode.kind === 'ambiguous') {
+      result.incomplete = true
+    }
+  } else {
+    let scriptIndex = -1
+    let language = executable
+    if (['osascript', 'deno', 'bun'].includes(executable)) {
+      const codeOptions = ['-c', '-e', '--eval', '-p', '--print']
+      scriptIndex = args.findIndex(({ value }) => codeOptions.includes(value ?? '')) + 1
+      const evalWord = args.find(({ value }) => value !== undefined && /^--(?:eval|print)=/.test(value))
+      if (!scriptIndex && evalWord)
+        result.inline = { language, code: evalWord.value!.replace(/^[^=]*=/, ''), word: evalWord }
+      // Short-option grammar differs per interpreter, so `-c'code'` or `-pe` is not decoded.
+      if (
+        args.some(({ value }) => value !== undefined && !codeOptions.includes(value) && /^-[A-Za-z]*[cep]/.test(value))
+      )
+        result.incomplete = true
+    } else if (executable === 'fish') {
+      scriptIndex = args.findIndex(({ value }) => value === '-c' || value === '--command') + 1
+      result.incomplete = true
+    } else if (executable === 'cmd') {
+      scriptIndex = args.findIndex(({ value }) => ['/c', '/k'].includes(value?.toLowerCase() ?? '')) + 1
+      language = 'cmd'
+    }
+    if (scriptIndex > 0) {
+      const word = args[scriptIndex]
+      if (!word) result.incomplete = true
+      else {
+        const code = word.value
+        result.inline = { language, code, word }
+        if (code === undefined || language === 'cmd') result.incomplete = true
+      }
     }
   }
   // `bash <(curl …)` runs code that another command produces.
@@ -601,19 +618,567 @@ export function discardsGitWorktree(command: CommandSemantics): boolean {
   )
 }
 
-/** Follow only a known byte-preserving cat stage; other programs do not prove where the body goes. */
-export function findHeredocConsumer(analysis: CommandAnalysis, heredoc: CommandHeredoc): CommandSemantics | undefined {
-  const pipeline = analysis.commands.filter((node) => node.pipeline === heredoc.pipeline)
-  let index = pipeline.findIndex(
-    (node) => node.range.start === heredoc.owner && node.range.source === heredoc.range.source
+const POSIX_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash'])
+const PYTHON_EXECUTABLES = new Set(['python', 'python3', 'py'])
+const NODE_EXECUTABLES = new Set(['node', 'nodejs'])
+const POWERSHELL_EXECUTABLES = new Set(['powershell', 'pwsh'])
+
+const SHELL_BOOL_SHORT_FLAGS = new Set([
+  'a',
+  'b',
+  'B',
+  'C',
+  'D',
+  'e',
+  'f',
+  'h',
+  'H',
+  'i',
+  'k',
+  'l',
+  'm',
+  'n',
+  'p',
+  'P',
+  'r',
+  't',
+  'T',
+  'u',
+  'v',
+  'x',
+  'E',
+  'L'
+])
+const SHELL_VALUE_SHORT_FLAGS = new Set(['o', 'O'])
+const SHELL_BOOL_LONG_FLAGS = new Set([
+  '--norc',
+  '--noprofile',
+  '--login',
+  '--posix',
+  '--restricted',
+  '--verbose',
+  '--debugger',
+  '--dump-strings',
+  '--dump-po-strings',
+  '--noediting',
+  '--wordexp',
+  '--protected',
+  '--rpm-requires',
+  '--pretty-print'
+])
+const SHELL_NOOP_LONG_FLAGS = new Set(['--help', '--version'])
+const SHELL_VALUE_LONG_FLAGS = new Set(['--rcfile', '--init-file'])
+
+const PYTHON_BOOL_SHORT_FLAGS = new Set(['b', 'B', 'd', 'E', 'i', 'I', 'O', 'P', 'q', 'R', 's', 'S', 'u', 'v', 'x'])
+const PYTHON_NOOP_SHORT_FLAGS = new Set(['h', 'V', '?'])
+const PYTHON_NOOP_LONG_FLAGS = new Set(['--help', '--help-env', '--help-xoptions', '--help-all', '--version'])
+const PYTHON_VALUE_SHORT_FLAGS = new Set(['W', 'X'])
+
+const NODE_NOOP_FLAGS = new Set(['-v', '--version', '-h', '--help'])
+const NODE_BOOL_FLAGS = new Set([
+  '-c',
+  '--check',
+  '-i',
+  '--interactive',
+  '--no-warnings',
+  '--no-deprecation',
+  '--throw-deprecation',
+  '--trace-deprecation',
+  '--trace-warnings',
+  '--trace-uncaught',
+  '--preserve-symlinks',
+  '--preserve-symlinks-main',
+  '--experimental-strip-types',
+  '--experimental-transform-types',
+  '--experimental-vm-modules',
+  '--experimental-fetch',
+  '--enable-source-maps',
+  '--watch',
+  '--test',
+  '--expose-gc',
+  '--zero-fill-buffers',
+  '--pending-deprecation',
+  '--frozen-intrinsics',
+  '--disallow-code-generation-from-strings',
+  '--no-addons',
+  '--no-global-search-paths',
+  '--use-bundled-ca',
+  '--use-system-ca',
+  '--inspect',
+  '--inspect-brk'
+])
+const NODE_VALUE_FLAGS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '-C',
+  '--conditions',
+  '--loader',
+  '--experimental-loader',
+  '--env-file',
+  '--env-file-if-exists',
+  '--input-type',
+  '--max-old-space-size',
+  '--redirect-warnings',
+  '--title',
+  '--diagnostic-dir',
+  '--icu-data-dir',
+  '--openssl-config',
+  '--v8-pool-size',
+  '--dns-result-order',
+  '--unhandled-rejections',
+  '--inspect-port',
+  '--test-name-pattern',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--watch-path',
+  '--cpu-prof-dir',
+  '--cpu-prof-name',
+  '--heap-prof-dir',
+  '--heap-prof-name',
+  '--heapsnapshot-signal',
+  '--trace-event-categories',
+  '--trace-event-file-pattern'
+])
+
+const POWERSHELL_BOOL_FLAGS = new Set([
+  '-noprofile',
+  '-nop',
+  '-noninteractive',
+  '-noni',
+  '-nologo',
+  '-nol',
+  '-noexit',
+  '-noe',
+  '-sta',
+  '-mta',
+  '-login',
+  '-l',
+  '-sshservermode',
+  '-m',
+  '-s'
+])
+const POWERSHELL_NOOP_FLAGS = new Set(['-help', '-h', '-?'])
+const POWERSHELL_VALUE_FLAGS = new Set([
+  '-executionpolicy',
+  '-ep',
+  '-windowstyle',
+  '-w',
+  '-version',
+  '-v',
+  '-inputformat',
+  '-if',
+  '-outputformat',
+  '-of',
+  '-workingdirectory',
+  '-wd',
+  '-psconsolefile',
+  '-configurationname',
+  '-config',
+  '-custompipename',
+  '-settingsfile'
+])
+
+const RUBY_BOOL_SHORT_FLAGS = new Set(['w', 'd', 'n', 'p', 'a', 'l', 's', 'c', 'S', 'U'])
+const RUBY_VALUE_SHORT_FLAGS = new Set(['I', 'r', 'C', 'E', 'K', 'F', 'W'])
+const PERL_BOOL_SHORT_FLAGS = new Set(['w', 'W', 'n', 'p', 'a', 'l', 's', 'c', 'S', 'T', 't', 'u', 'U', 'X'])
+const PERL_VALUE_SHORT_FLAGS = new Set(['I', 'M', 'm', 'C', 'F'])
+
+function classifyShellExecution(args: readonly (string | undefined)[]): InterpreterExecutionMode {
+  let readStdin = false
+  let inlineFlag = false
+  let index = 0
+  while (index < args.length) {
+    const arg = args[index]
+    if (arg === undefined) {
+      if (inlineFlag) break
+      return { kind: 'ambiguous', language: 'bash' }
+    }
+    if (arg === '--') {
+      index++
+      break
+    }
+    if (arg === '-') {
+      if (inlineFlag) {
+        index++
+        break
+      }
+      return { kind: 'stdin', language: 'bash' }
+    }
+    if (arg.startsWith('--')) {
+      const [option, attached] = arg.split(/=(.*)/s)
+      if (SHELL_NOOP_LONG_FLAGS.has(option)) return { kind: 'file', language: 'bash' }
+      if (SHELL_BOOL_LONG_FLAGS.has(option) && attached === undefined) {
+        index++
+        continue
+      }
+      if (SHELL_VALUE_LONG_FLAGS.has(option)) {
+        if (attached === undefined) {
+          if (index + 1 >= args.length || args[index + 1] === undefined) return { kind: 'ambiguous', language: 'bash' }
+          index++
+        }
+        index++
+        continue
+      }
+      return { kind: 'ambiguous', language: 'bash' }
+    }
+    if ((arg.startsWith('-') || arg.startsWith('+')) && arg.length > 1) {
+      let valueCount = 0
+      for (let offset = 1; offset < arg.length; offset++) {
+        const ch = arg[offset]
+        if (ch === 'c' && arg.startsWith('-')) {
+          inlineFlag = true
+        } else if (ch === 's' && arg.startsWith('-')) {
+          readStdin = true
+        } else if (SHELL_VALUE_SHORT_FLAGS.has(ch)) {
+          valueCount++
+        } else if (!SHELL_BOOL_SHORT_FLAGS.has(ch) && ch !== 's') {
+          return { kind: 'ambiguous', language: 'bash' }
+        }
+      }
+      for (let count = 0; count < valueCount; count++) {
+        if (index + 1 >= args.length || args[index + 1] === undefined) return { kind: 'ambiguous', language: 'bash' }
+        index++
+      }
+      index++
+      continue
+    }
+    break
+  }
+  if (inlineFlag) {
+    if (index >= args.length) return { kind: 'ambiguous', language: 'bash' }
+    return { kind: 'inline', language: 'bash', code: args[index], wordIndex: index }
+  }
+  if (readStdin || index >= args.length) return { kind: 'stdin', language: 'bash' }
+  return { kind: 'file', language: 'bash' }
+}
+
+function classifyPythonExecution(language: string, args: readonly (string | undefined)[]): InterpreterExecutionMode {
+  let index = 0
+  while (index < args.length) {
+    const arg = args[index]
+    if (arg === undefined) return { kind: 'ambiguous', language }
+    if (arg === '-') return { kind: 'stdin', language }
+    if (arg === '--') {
+      index++
+      break
+    }
+    if (arg.startsWith('--')) {
+      const [option, attached] = arg.split(/=(.*)/s)
+      if (PYTHON_NOOP_LONG_FLAGS.has(option)) return { kind: 'file', language }
+      if (option === '--check-hash-based-pycs') {
+        if (attached === undefined) {
+          if (index + 1 >= args.length || args[index + 1] === undefined) return { kind: 'ambiguous', language }
+          index++
+        }
+        index++
+        continue
+      }
+      return { kind: 'ambiguous', language }
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      for (let offset = 1; offset < arg.length; offset++) {
+        const ch = arg[offset]
+        if (ch === 'c') {
+          if (offset + 1 < arg.length)
+            return { kind: 'inline', language, code: arg.slice(offset + 1), wordIndex: index }
+          if (index + 1 >= args.length) return { kind: 'ambiguous', language }
+          return { kind: 'inline', language, code: args[index + 1], wordIndex: index + 1 }
+        }
+        if (ch === 'm') {
+          if (offset + 1 < arg.length) return { kind: 'file', language }
+          if (index + 1 >= args.length || args[index + 1] === undefined) return { kind: 'ambiguous', language }
+          return { kind: 'file', language }
+        }
+        if (PYTHON_VALUE_SHORT_FLAGS.has(ch)) {
+          if (offset + 1 < arg.length) break
+          if (index + 1 >= args.length || args[index + 1] === undefined) return { kind: 'ambiguous', language }
+          index++
+          break
+        }
+        if (PYTHON_NOOP_SHORT_FLAGS.has(ch)) return { kind: 'file', language }
+        if (!PYTHON_BOOL_SHORT_FLAGS.has(ch)) return { kind: 'ambiguous', language }
+      }
+      index++
+      continue
+    }
+    return { kind: 'file', language }
+  }
+  return index < args.length ? { kind: 'file', language } : { kind: 'stdin', language }
+}
+
+function classifyNodeExecution(language: string, args: readonly (string | undefined)[]): InterpreterExecutionMode {
+  let index = 0
+  while (index < args.length) {
+    const arg = args[index]
+    if (arg === undefined) return { kind: 'ambiguous', language }
+    if (arg === '-') return { kind: 'stdin', language }
+    if (arg === '--') {
+      index++
+      break
+    }
+    if (arg.startsWith('-')) {
+      const [option, attached] = arg.split(/=(.*)/s)
+      if (NODE_NOOP_FLAGS.has(option)) return { kind: 'file', language }
+      if (option === '--eval' || option === '--print') {
+        if (attached !== undefined) return { kind: 'inline', language, code: attached, wordIndex: index }
+        if (index + 1 >= args.length) return { kind: 'ambiguous', language }
+        return { kind: 'inline', language, code: args[index + 1], wordIndex: index + 1 }
+      }
+      if (!option.startsWith('--') && /^-[ceip]*[ep][ceip]*$/.test(option)) {
+        if (index + 1 >= args.length) return { kind: 'ambiguous', language }
+        return { kind: 'inline', language, code: args[index + 1], wordIndex: index + 1 }
+      }
+      if (NODE_VALUE_FLAGS.has(option)) {
+        if (attached === undefined) {
+          if (index + 1 >= args.length || args[index + 1] === undefined) return { kind: 'ambiguous', language }
+          index++
+        }
+        index++
+        continue
+      }
+      if (NODE_BOOL_FLAGS.has(option) && attached === undefined) {
+        index++
+        continue
+      }
+      return { kind: 'ambiguous', language }
+    }
+    return { kind: 'file', language }
+  }
+  return index < args.length ? { kind: 'file', language } : { kind: 'stdin', language }
+}
+
+function classifyPowerShellExecution(args: readonly (string | undefined)[]): InterpreterExecutionMode {
+  let index = 0
+  while (index < args.length) {
+    const arg = args[index]
+    if (arg === undefined) return { kind: 'ambiguous', language: 'powershell' }
+    if (arg === '-') return { kind: 'stdin', language: 'powershell' }
+    if (arg.startsWith('-')) {
+      const lower = arg.toLowerCase()
+      if (POWERSHELL_NOOP_FLAGS.has(lower)) return { kind: 'file', language: 'powershell' }
+      if (lower === '-encodedcommand' || lower === '-enc' || lower === '-ec') {
+        if (index + 1 >= args.length) return { kind: 'ambiguous', language: 'powershell' }
+        return { kind: 'inline', language: 'powershell', code: args[index + 1], wordIndex: index + 1, encoded: true }
+      }
+      if (lower === '-command' || lower === '-c') {
+        if (index + 1 >= args.length) return { kind: 'ambiguous', language: 'powershell' }
+        if (args[index + 1] === '-') return { kind: 'stdin', language: 'powershell' }
+        return { kind: 'inline', language: 'powershell', code: args[index + 1], wordIndex: index + 1 }
+      }
+      if (lower === '-file' || lower === '-f') {
+        if (index + 1 >= args.length || args[index + 1] === undefined)
+          return { kind: 'ambiguous', language: 'powershell' }
+        return args[index + 1] === '-'
+          ? { kind: 'stdin', language: 'powershell' }
+          : { kind: 'file', language: 'powershell' }
+      }
+      if (POWERSHELL_VALUE_FLAGS.has(lower)) {
+        if ((lower === '-version' || lower === '-v') && index + 1 >= args.length)
+          return { kind: 'file', language: 'powershell' }
+        if (index + 1 >= args.length || args[index + 1] === undefined)
+          return { kind: 'ambiguous', language: 'powershell' }
+        index += 2
+        continue
+      }
+      if (POWERSHELL_BOOL_FLAGS.has(lower)) {
+        index++
+        continue
+      }
+      return { kind: 'ambiguous', language: 'powershell' }
+    }
+    return { kind: 'file', language: 'powershell' }
+  }
+  return { kind: 'stdin', language: 'powershell' }
+}
+
+function classifyRubyOrPerlExecution(
+  language: 'ruby' | 'perl',
+  args: readonly (string | undefined)[]
+): InterpreterExecutionMode {
+  const boolFlags = language === 'ruby' ? RUBY_BOOL_SHORT_FLAGS : PERL_BOOL_SHORT_FLAGS
+  const valueFlags = language === 'ruby' ? RUBY_VALUE_SHORT_FLAGS : PERL_VALUE_SHORT_FLAGS
+  let index = 0
+  while (index < args.length) {
+    const arg = args[index]
+    if (arg === undefined) return { kind: 'ambiguous', language }
+    if (arg === '-') return { kind: 'stdin', language }
+    if (arg === '--') {
+      index++
+      break
+    }
+    if (arg.startsWith('--')) {
+      if (arg === '--version' || arg === '--help') return { kind: 'file', language }
+      if (language === 'ruby' && arg === '--disable-gems') {
+        index++
+        continue
+      }
+      return { kind: 'ambiguous', language }
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      for (let offset = 1; offset < arg.length; offset++) {
+        const ch = arg[offset]
+        if (ch === 'e' || (language === 'perl' && ch === 'E')) {
+          if (offset + 1 < arg.length)
+            return { kind: 'inline', language, code: arg.slice(offset + 1), wordIndex: index }
+          if (index + 1 >= args.length) return { kind: 'ambiguous', language }
+          return { kind: 'inline', language, code: args[index + 1], wordIndex: index + 1 }
+        }
+        if (ch === 'v' || ch === 'V' || ch === 'h') return { kind: 'file', language }
+        if (valueFlags.has(ch)) {
+          if (offset + 1 < arg.length) break
+          if (index + 1 >= args.length || args[index + 1] === undefined) return { kind: 'ambiguous', language }
+          index++
+          break
+        }
+        if (!boolFlags.has(ch)) return { kind: 'ambiguous', language }
+      }
+      index++
+      continue
+    }
+    return { kind: 'file', language }
+  }
+  return index < args.length ? { kind: 'file', language } : { kind: 'stdin', language }
+}
+
+/** Shared execution-mode classification for shells and scripting interpreters. */
+export function classifyInterpreterExecution(
+  executable: string,
+  args: readonly (string | undefined)[]
+): InterpreterExecutionMode | undefined {
+  if (POSIX_SHELLS.has(executable)) return classifyShellExecution(args)
+  if (PYTHON_EXECUTABLES.has(executable)) return classifyPythonExecution(executable, args)
+  if (NODE_EXECUTABLES.has(executable)) return classifyNodeExecution(executable, args)
+  if (POWERSHELL_EXECUTABLES.has(executable)) return classifyPowerShellExecution(args)
+  if (executable === 'ruby' || executable === 'perl') return classifyRubyOrPerlExecution(executable, args)
+  return undefined
+}
+
+function commandPipelines(node: { pipeline: string; pipelines?: readonly string[] }): readonly string[] {
+  return node.pipelines?.length ? node.pipelines : [node.pipeline]
+}
+
+function inPipeline(node: ExecutableCommand, pipelineId: string): boolean {
+  return commandPipelines(node).includes(pipelineId)
+}
+
+function sharedPipeline(
+  a: { pipeline: string; pipelines?: readonly string[]; range: CommandRange },
+  b: { pipeline: string; pipelines?: readonly string[]; range: CommandRange }
+): string | undefined {
+  if (a.range.source !== b.range.source) return undefined
+  const bPipelines = commandPipelines(b)
+  const aPipelines = commandPipelines(a)
+  for (let index = aPipelines.length - 1; index >= 0; index--) {
+    if (bPipelines.includes(aPipelines[index])) return aPipelines[index]
+  }
+  return undefined
+}
+
+function withinRange(inner: CommandRange, outer: CommandRange): boolean {
+  return inner.source === outer.source && inner.start >= outer.start && inner.end <= outer.end
+}
+
+function pipelineCommands(analysis: CommandAnalysis, pipelineId: string, source: number): ExecutableCommand[] {
+  return analysis.commands.filter((node) => node.range.source === source && inPipeline(node, pipelineId))
+}
+
+function isStatementPipeline(pipelineId: string): boolean {
+  return pipelineId.includes(':statement:')
+}
+
+export function sharesPipeline(a: ExecutableCommand, b: ExecutableCommand): boolean {
+  if (a.range.source !== b.range.source) return false
+  const aPipelines = commandPipelines(a)
+  const bPipelines = commandPipelines(b)
+  const aReal = aPipelines.filter((id) => !isStatementPipeline(id))
+  const bReal = bPipelines.filter((id) => !isStatementPipeline(id))
+  if (aReal.length && bReal.length) return aReal.some((id) => bReal.includes(id))
+  return aPipelines.some((id) => bPipelines.includes(id))
+}
+
+/** Whether a redirection or heredoc targets standard input (fd 0, default when unspecified). */
+export function targetsStdin(redirection: { descriptor?: number; raw?: string; line?: string }): boolean {
+  if (redirection.descriptor !== undefined) return redirection.descriptor === 0
+  const prefix = redirection.raw?.trimStart().match(/^(\d+)[<>]/)
+  if (prefix) return Number.parseInt(prefix[1], 10) === 0
+  return true
+}
+
+export function isStdinForwardingCat(command: CommandSemantics | undefined): boolean {
+  if (
+    !command ||
+    command.executable !== 'cat' ||
+    command.incomplete ||
+    command.wrappers.some(({ executable }) => executable === 'xargs')
   )
-  if (index < 0) return undefined
+    return false
+  let afterDoubleDash = false
+  for (const { value } of command.args) {
+    if (value === undefined) return false
+    if (!afterDoubleDash && value === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (value === '-') continue
+    if (!afterDoubleDash && value === '-u') continue
+    return false
+  }
+  return true
+}
+
+function followCatForwarding(pipeline: readonly ExecutableCommand[], startIndex: number): CommandSemantics | undefined {
+  let index = startIndex
   while (index < pipeline.length) {
     const command = interpretCommand(pipeline[index++])
     if (!command) return undefined
-    if (command.executable !== 'cat' || command.args.some(({ value }) => value !== '-' && value !== '-u'))
-      return command
-    if (index === pipeline.length) return command
+    if (!isStdinForwardingCat(command) || index === pipeline.length) return command
   }
   return undefined
+}
+
+/** Follow only a known byte-preserving cat stage; other programs do not prove where the body goes. */
+export function findHeredocConsumer(
+  analysis: CommandAnalysis,
+  heredoc: Pick<CommandHeredoc, 'owner' | 'ownerRange' | 'pipeline' | 'pipelines' | 'range'>,
+  pipelineId = heredoc.pipelines?.find((id) => !isStatementPipeline(id)) ?? heredoc.pipeline
+): CommandSemantics | undefined {
+  const pipeline = pipelineCommands(analysis, pipelineId, heredoc.range.source)
+  if (heredoc.owner !== undefined) {
+    const index = pipeline.findIndex((node) => node.range.start === heredoc.owner)
+    return index < 0 ? undefined : followCatForwarding(pipeline, index)
+  }
+  if (heredoc.ownerRange) {
+    const owned = pipeline.filter((node) => withinRange(node.range, heredoc.ownerRange!))
+    if (owned.length === 0) return undefined
+    if (!owned.every((node) => isStdinForwardingCat(interpretCommand(node)))) {
+      return followCatForwarding(owned, 0)
+    }
+    const nextIndex = pipeline.indexOf(owned.at(-1)!) + 1
+    return nextIndex < pipeline.length ? followCatForwarding(pipeline, nextIndex) : undefined
+  }
+  return undefined
+}
+
+/** Whether `redirect` applies to `target` directly, via an enclosing compound node, or through byte-preserving `cat` stages. */
+export function redirectionTargetsCommand(
+  analysis: CommandAnalysis,
+  redirect: CommandRedirection,
+  target: ExecutableCommand
+): boolean {
+  const pipelineId = sharedPipeline(redirect, target)
+  if (!pipelineId) return false
+  if (redirect.owner !== undefined) return findHeredocConsumer(analysis, redirect, pipelineId)?.node === target
+  if (redirect.ownerRange) {
+    if (withinRange(target.range, redirect.ownerRange)) {
+      if (target.pipeline === redirect.pipeline) return true
+      return findHeredocConsumer(analysis, redirect, target.pipeline)?.node === target
+    }
+    const pipeline = pipelineCommands(analysis, pipelineId, redirect.range.source)
+    const owned = pipeline.filter((node) => withinRange(node.range, redirect.ownerRange!))
+    if (owned.length === 0 || !owned.every((node) => isStdinForwardingCat(interpretCommand(node)))) return false
+    const nextIndex = pipeline.indexOf(owned.at(-1)!) + 1
+    return nextIndex < pipeline.length && followCatForwarding(pipeline, nextIndex)?.node === target
+  }
+  return true
 }

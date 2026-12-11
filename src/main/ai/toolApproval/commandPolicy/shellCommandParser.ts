@@ -1,5 +1,5 @@
 import { parseCommandSyntax } from './commandParser'
-import { findHeredocConsumer, resolveCommandWords } from './commandSemantics'
+import { findHeredocConsumer, redirectionTargetsCommand, resolveCommandWords, targetsStdin } from './commandSemantics'
 
 export interface ShellCommand {
   /** Basename without `.exe`, lowercased (`C:\Tools\sc.exe` → `sc`). */
@@ -46,7 +46,10 @@ export function parseShellCommand(command: string, powershell = false): ParsedSh
   const pipelines = new Map<string, ShellCommand[]>()
   for (const node of parsed.commands) {
     const stdin = parsed.redirections
-      .filter((redirect) => redirect.pipeline === node.pipeline && redirect.operator === '<<<')
+      .filter(
+        (redirect) =>
+          redirect.operator === '<<<' && targetsStdin(redirect) && redirectionTargetsCommand(parsed, redirect, node)
+      )
       .flatMap((redirect) => (redirect.target ? [redirect.target.value ?? redirect.target.raw] : []))
     const resolved = resolveCommand(
       node.words.map((word) => word.value ?? word.raw),
@@ -60,7 +63,7 @@ export function parseShellCommand(command: string, powershell = false): ParsedSh
   return {
     pipelines: [...pipelines.values()].map((commands) => ({ commands })),
     heredocs: parsed.heredocs.map((heredoc) => {
-      const resolved = findHeredocConsumer(parsed, heredoc)
+      const resolved = targetsStdin(heredoc) ? findHeredocConsumer(parsed, heredoc) : undefined
       return {
         ...heredoc,
         ...(resolved
